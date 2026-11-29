@@ -3,6 +3,8 @@
 Run:  python app.py
 Open: http://127.0.0.1:5000
 """
+import base64
+import binascii
 import html as html_lib
 import json
 import os
@@ -26,7 +28,8 @@ TITLE_MODEL = os.environ.get("TITLE_MODEL", "").strip()  # optional: fixed model
 OLLAMA_SITE = os.environ.get("OLLAMA_SITE", "https://ollama.com").rstrip("/")  # where the downloadable-model list comes from
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 30 * 1024 * 1024  # 30 MB per upload
+MAX_FILE_BYTES = 30 * 1024 * 1024  # documents added to a chat
+app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # room for several photos in one message
 UPLOAD_DIR = Path(os.environ.get("CHAT_UPLOAD_DIR", BASE_DIR / "uploads"))
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 ALLOWED_EXTENSIONS = {
@@ -73,6 +76,13 @@ def init_db():
                 created_at REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id);
+            CREATE TABLE IF NOT EXISTS message_images (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                mime       TEXT NOT NULL,
+                data       BLOB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_images_message ON message_images(message_id);
             CREATE TABLE IF NOT EXISTS chat_files (
                 id          TEXT PRIMARY KEY,
                 chat_id     TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
@@ -267,12 +277,12 @@ def _kv_bytes_per_token(mi, arch):
         return None
 
 
-def recommend_ctx(max_ctx, kv_per_token, size, thinking):
+def recommend_ctx(max_ctx, kv_per_token, size, thinking, vision=False):
     """The automatic context size for a model.
 
     Rule: the biggest standard size whose attention cache stays within half the
-    size of the model itself, but never below 4k (8k for reasoning models, whose
-    thinking eats context), never above 32k, never above what the model supports.
+    size of the model itself, but never below 4k (8k for reasoning and vision models:
+    thinking and images eat context), never above 32k, never above what the model supports.
     Without the numbers to do that, 8k (16k for reasoning models).
     """
     if not max_ctx:
@@ -280,7 +290,7 @@ def recommend_ctx(max_ctx, kv_per_token, size, thinking):
     hi = min(max_ctx, 32768)
     if not (kv_per_token and size):
         return min(16384 if thinking else 8192, hi)
-    best = floor = min(8192 if thinking else 4096, hi)
+    best = floor = min(8192 if (thinking or vision) else 4096, hi)
     for s in CTX_STEPS:
         if floor < s <= hi and kv_per_token * s <= size * 0.5:
             best = s
@@ -302,6 +312,7 @@ def get_model_info(name):
     max_ctx = mx if isinstance(mx, int) and mx > 0 else None
     caps = j.get("capabilities")  # missing on old Ollama versions
     thinking = isinstance(caps, list) and "thinking" in caps
+    vision = ("vision" in caps) if isinstance(caps, list) else None  # None = unknown (old Ollama)
     size = None
     try:
         tags = requests.get(f"{OLLAMA_URL}/api/tags", timeout=5).json()
@@ -315,8 +326,8 @@ def get_model_info(name):
         if max_ctx not in steps:
             steps.append(max_ctx)
     info = {
-        "name": name, "max_context": max_ctx, "kv_bytes_per_token": kv, "size": size, "thinking": thinking,
-        "recommended_context": recommend_ctx(max_ctx, kv, size, thinking), "steps": steps,
+        "name": name, "max_context": max_ctx, "kv_bytes_per_token": kv, "size": size, "thinking": thinking, "vision": vision,
+        "recommended_context": recommend_ctx(max_ctx, kv, size, thinking, vision is True), "steps": steps,
     }
     _info_cache[name] = (time.time(), info)
     return info
@@ -414,6 +425,64 @@ def open_chat(payload):
 
 
 # --------------------------------------------------------------------------
+# Images (vision models)
+# The page sends pictures as base64 data URLs together with the message. They
+# are stored in the database (so they are still there when you reopen the chat)
+# and re-sent with the conversation, because Ollama keeps no state between
+# requests. Text-only models never receive them.
+# --------------------------------------------------------------------------
+MAX_IMAGES = 6
+MAX_IMAGE_BYTES = 15 * 1024 * 1024
+
+
+def sniff_mime(b):
+    """Image type from the file's first bytes; None if it isn't a picture we accept."""
+    if b.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if b.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if b[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def decode_images(raw):
+    """Pictures from the request -> ([(mime, bytes), ...], None), or (None, error message)."""
+    if not raw:
+        return [], None
+    if not isinstance(raw, list) or len(raw) > MAX_IMAGES:
+        return None, f"At most {MAX_IMAGES} images per message"
+    out = []
+    for item in raw:
+        if not isinstance(item, str):
+            return None, "Bad image data"
+        b64 = item.split(",", 1)[1] if item.startswith("data:") and "," in item else item
+        try:
+            data = base64.b64decode("".join(b64.split()), validate=True)
+        except (binascii.Error, ValueError):
+            return None, "Bad image data"
+        mime = sniff_mime(data)
+        if not mime or len(data) > MAX_IMAGE_BYTES:
+            return None, "Unsupported or too large image (use JPEG, PNG, WebP or GIF)"
+        out.append((mime, data))
+    return out, None
+
+
+@app.get("/api/images/<int:image_id>")
+def get_image(image_id):
+    with get_db() as conn:
+        row = conn.execute("SELECT mime, data FROM message_images WHERE id = ?", (image_id,)).fetchone()
+    if not row:
+        return error("Image not found", 404)
+    resp = Response(row["data"], mimetype=row["mime"])
+    resp.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
+
+
+# --------------------------------------------------------------------------
 # Pages
 # --------------------------------------------------------------------------
 @app.get("/")
@@ -469,7 +538,7 @@ def upload_chat_file(chat_id):
     try:
         upload.save(target)
         size = target.stat().st_size
-        if size > app.config["MAX_CONTENT_LENGTH"]:
+        if size > MAX_FILE_BYTES:
             target.unlink(missing_ok=True)
             return error("File exceeds the 30 MB upload limit")
         extracted = extract_file_text(target, ext)
@@ -579,10 +648,16 @@ def get_chat(chat_id):
         if not chat:
             return error("Chat not found", 404)
         msgs = conn.execute(
-            "SELECT role, content, model, thinking, think_ms FROM messages WHERE chat_id = ? ORDER BY id", (chat_id,)
+            "SELECT id, role, content, model, thinking, think_ms FROM messages WHERE chat_id = ? ORDER BY id", (chat_id,)
         ).fetchall()
+        pics = {}
+        for row in conn.execute(
+            "SELECT id, message_id FROM message_images WHERE message_id IN"
+            " (SELECT id FROM messages WHERE chat_id = ?) ORDER BY id", (chat_id,)
+        ):
+            pics.setdefault(row["message_id"], []).append(row["id"])
     out = dict(chat)
-    out["messages"] = [dict(m) for m in msgs]
+    out["messages"] = [{**dict(m), "images": pics.get(m["id"], [])} for m in msgs]
     return jsonify(out)
 
 
@@ -629,7 +704,10 @@ def delete_chat(chat_id):
 def send_message(chat_id):
     data = request.get_json(silent=True) or {}
     content = (data.get("content") or "").strip()
-    if not content:
+    images, err = decode_images(data.get("images"))
+    if err:
+        return error(err)
+    if not content and not images:
         return error("Empty message")
 
     now = time.time()
@@ -644,32 +722,48 @@ def send_message(chat_id):
         num_ctx = clean_ctx(data["num_ctx"]) if "num_ctx" in data else chat["num_ctx"]
         think = (0 if data["think"] in (0, False) else 1) if "think" in data else chat["think"]
 
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO messages (chat_id, role, content, created_at) VALUES (?,?,?,?)",
             (chat_id, "user", content, now),
         )
+        for mime, blob in images:
+            conn.execute("INSERT INTO message_images (message_id, mime, data) VALUES (?,?,?)", (cur.lastrowid, mime, blob))
         title = chat["title"]
         if title == "New chat":
-            title = " ".join(content.split())[:50] or "New chat"
+            title = " ".join(content.split())[:50] or ("Image" if images else "New chat")
         conn.execute(
             "UPDATE chats SET model = ?, title = ?, num_ctx = ?, think = ?, updated_at = ? WHERE id = ?",
             (model, title, num_ctx, think, now, chat_id),
         )
         history = conn.execute(  # reasoning is never sent back, and neither are empty (stopped) replies
-            "SELECT role, content FROM messages WHERE chat_id = ? AND content != '' ORDER BY id", (chat_id,)
+            "SELECT id, role, content FROM messages WHERE chat_id = ?"
+            " AND NOT (role = 'assistant' AND content = '') ORDER BY id", (chat_id,)
         ).fetchall()
+        pics = {}  # every earlier picture goes along too, so you can keep talking about it
+        for row in conn.execute(
+            "SELECT message_id, data FROM message_images WHERE message_id IN"
+            " (SELECT id FROM messages WHERE chat_id = ?) ORDER BY id", (chat_id,)
+        ):
+            pics.setdefault(row["message_id"], []).append(base64.b64encode(row["data"]).decode("ascii"))
         system_prompt = chat["system_prompt"]
 
     messages = []
     if system_prompt.strip():
         messages.append({"role": "system", "content": system_prompt})
-    messages += [{"role": m["role"], "content": m["content"]} for m in history]
+    for m in history:
+        msg = {"role": m["role"], "content": m["content"]}
+        if m["id"] in pics:
+            msg["images"] = pics[m["id"]]
+        messages.append(msg)
     # Inject retrieved excerpts only into this request. Stored chat history remains clean.
     file_context = relevant_file_context(chat_id, content)
     if file_context and messages and messages[-1]["role"] == "user":
         messages[-1]["content"] += "\n\n[Relevant attached-file context]\n" + file_context
 
     info = safe_model_info(model)
+    if info and info.get("vision") is False:  # a text-only model can't take pictures: leave them out
+        for m in messages:
+            m.pop("images", None)
     ctx = resolve_ctx(info, num_ctx)
     payload = {"model": model, "messages": messages, "stream": True}
     if ctx:
@@ -765,13 +859,14 @@ def generate_title(chat_id):
         if not chat["title_auto"]:
             return jsonify({"title": chat["title"], "changed": False})
         msgs = conn.execute(
-            "SELECT role, content FROM messages WHERE chat_id = ? AND content != '' ORDER BY id LIMIT 2", (chat_id,)
+            "SELECT role, content FROM messages WHERE chat_id = ? AND NOT (role = 'assistant' AND content = '')"
+            " ORDER BY id LIMIT 2", (chat_id,)
         ).fetchall()
     if len(msgs) < 2:
         return error("Not enough messages yet", 409)
 
     model = TITLE_MODEL or chat["model"]
-    convo = f"User: {msgs[0]['content'][:600]}\n\nAssistant: {msgs[1]['content'][:600]}"
+    convo = f"User: {(msgs[0]['content'] or '(sent an image)')[:600]}\n\nAssistant: {msgs[1]['content'][:600]}"
     prompt = [
         {
             "role": "system",
